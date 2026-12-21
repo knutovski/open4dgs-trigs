@@ -35,6 +35,8 @@ from trigs.compat.device import get_default_device  # macOS port
 import torchvision.io as tv_io
 import torch.nn.functional as F
 
+from trigs.io.undistort import undistort_maps
+
 log = logging.getLogger(__name__)
 
 try:
@@ -237,6 +239,7 @@ class FreeTimeParser:
         camera_ids = []
         Ks_dict = dict()
         params_dict = dict()
+        camtype_dict = dict()
         imsize_dict = dict()
         mask_dict = dict()
         bottom = np.array([0, 0, 0, 1]).reshape(1, 4)
@@ -306,6 +309,11 @@ class FreeTimeParser:
             Ks_dict[camera_id] = K
 
             # Distortion parameters
+            if "FISHEYE" in model_name and "OPENCV_FISHEYE" not in model_name:
+                raise ValueError(
+                    f"Camera {camera_id}: fisheye model {model_name} is not supported; "
+                    "calibrate with OPENCV_FISHEYE."
+                )
             if "PINHOLE" in model_name or model_name in ["0", "1"]:
                 params = np.empty(0, dtype=np.float32)
                 camtype = "perspective"
@@ -355,6 +363,7 @@ class FreeTimeParser:
                 camtype = "perspective"
 
             params_dict[camera_id] = params
+            camtype_dict[camera_id] = camtype
             imsize_dict[camera_id] = (cam_width // factor, cam_height // factor)
             mask_dict[camera_id] = None
 
@@ -466,7 +475,9 @@ class FreeTimeParser:
         self.transform = transform
         self.max_camera_id = max(camera_ids) if camera_ids else 0
         self.colmap_format = colmap_format
-        self.camtype = camtype
+        # Cameras may mix lens types; ``camtype`` only summarises the rig.
+        self.camtype_dict = camtype_dict
+        self.camtype = "fisheye" if "fisheye" in camtype_dict.values() else "perspective"
 
         # Undistortion maps
         self.mapx_dict = dict()
@@ -500,40 +511,11 @@ class FreeTimeParser:
             self.Ks_raw_dict[camera_id] = K.copy()
             self.imsize_raw_dict[camera_id] = (int(width), int(height))
 
-            if self.camtype == "perspective":
-                K_undist, roi_undist = cv2.getOptimalNewCameraMatrix(
-                    K, params, (width, height), 0
-                )
-                mapx, mapy = cv2.initUndistortRectifyMap(
-                    K, params, None, K_undist, (width, height), cv2.CV_32FC1
-                )
-            elif self.camtype == "fisheye":
-                fx, fy = K[0, 0], K[1, 1]
-                cx, cy = K[0, 2], K[1, 2]
-                grid_x, grid_y = np.meshgrid(
-                    np.arange(width, dtype=np.float32),
-                    np.arange(height, dtype=np.float32),
-                    indexing="xy",
-                )
-                x1 = (grid_x - cx) / fx
-                y1 = (grid_y - cy) / fy
-                theta = np.sqrt(x1**2 + y1**2)
-                r = 1.0 + params[0] * theta**2 + params[1] * theta**4 + \
-                    params[2] * theta**6 + params[3] * theta**8
-                mapx = (fx * x1 * r + width // 2).astype(np.float32)
-                mapy = (fy * y1 * r + height // 2).astype(np.float32)
-
-                mask = np.logical_and(
-                    np.logical_and(mapx > 0, mapy > 0),
-                    np.logical_and(mapx < width - 1, mapy < height - 1),
-                )
-                y_indices, x_indices = np.nonzero(mask)
-                y_min, y_max = y_indices.min(), y_indices.max() + 1
-                x_min, x_max = x_indices.min(), x_indices.max() + 1
-                K_undist = K.copy()
-                roi_undist = [x_min, y_min, x_max - x_min, y_max - y_min]
-            else:
-                continue
+            # Parsers without per-camera types (io/selfcap.py) set only ``camtype``.
+            camtype = getattr(self, "camtype_dict", {}).get(camera_id, self.camtype)
+            mapx, mapy, K_undist, roi_undist = undistort_maps(
+                camtype, K, params, int(width), int(height)
+            )
 
             # Apply each camera's own ROI crop to intrinsics.
             x_min, y_min, roi_w, roi_h = [int(v) for v in roi_undist]

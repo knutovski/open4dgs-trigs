@@ -710,7 +710,8 @@ def _rs_sensor_mapping(parser, training_cam_ids, device) -> dict:
         K = getattr(parser, "Ks_raw_dict", {}).get(cid, parser.Ks_dict[cid])
         w, h = getattr(parser, "imsize_raw_dict", {}).get(cid, parser.imsize_dict[cid])
         prm = np.asarray(parser.params_dict.get(cid, []), dtype=np.float64).reshape(-1)
-        if getattr(parser, "camtype", "perspective") != "perspective" and len(prm):
+        camtype = getattr(parser, "camtype_dict", {}).get(cid, getattr(parser, "camtype", "perspective"))
+        if camtype != "perspective" and len(prm):
             raise SystemExit("row-axis rolling shutter supports perspective (OPENCV) cameras only")
         d = np.zeros(5); d[:min(len(prm), 5)] = prm[:5]
         Ks.append(torch.as_tensor(np.asarray(K, dtype=np.float64), dtype=torch.float32))
