@@ -372,6 +372,11 @@ class TrigsTrainingConfig:
     # "float16" stores shN (most of the bytes) as half.
     viewer_snapshot_dtype: str = "float32"
     masked_rgb_loss: bool = False
+    # OPT-IN, for enclosed scenes without masks (rooms, halls): put a new random
+    # background colour behind the render at every step. With the implicit black
+    # background, dark clothes and walls can be explained by leaving a hole, which
+    # shows from every other viewpoint. Not for scenes with open sky or alpha GT.
+    random_background: bool = False
     # Composite the render over a constant background and supervise the full
     # frame, instead of substituting GT outside the mask (which zeroes the
     # gradient there). Restores photometric pressure on out-of-mask mass and
@@ -3643,6 +3648,9 @@ class TrigsTrainer:
     ) -> tuple[Tensor, Tensor, Tensor]:
         """RGB, alpha-outside and alpha-mask losses for one rendered camera."""
         pred_color = render_colors[0]
+        if config.random_background:
+            bg_alpha = render_alphas[0].reshape(*pred_color.shape[:2], 1).float().clamp(0.0, 1.0)
+            pred_color = pred_color + (1.0 - bg_alpha) * torch.rand(3, device=pred_color.device)
         clamp_for_loss = bool(getattr(config, "clamp_render_for_loss", True))
         if "cam_gain" in params:
             pred_color = pred_color * params["cam_gain"][cam_idx] + params["cam_bias"][cam_idx]
