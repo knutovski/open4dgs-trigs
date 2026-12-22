@@ -1302,6 +1302,16 @@ def _enforce_relocation_class_invariants(params: dict) -> int:
 # Service
 # =============================================================================
 
+def _raise_on_nonfinite_grads(params, step: int) -> None:
+    bad = {
+        name: int((~torch.isfinite(p.grad)).sum())
+        for name, p in params.items()
+        if getattr(p, "grad", None) is not None and not bool(torch.isfinite(p.grad).all())
+    }
+    if bad:
+        raise RuntimeError(f"Non-finite gradients at step {step} (values per parameter): {bad}")
+
+
 class TrigsTrainer:
     """TRiGS coupled-SE(3) + Bézier-residual 4D trainer.
 
@@ -5627,6 +5637,11 @@ class TrigsTrainer:
                     else torch.zeros_like(opdiag_photo)
                 )
                 opdiag_logit_before = params["opacities"].data.reshape(-1).clone()
+
+            # The safety clamp below maps NaN to 0, which would silently
+            # collapse the scene to the origin. Stop on bad gradients instead.
+            if step < 10 or step % 100 == 0:
+                _raise_on_nonfinite_grads(params, step)
 
             for opt in optimizers.values():
                 opt.step()

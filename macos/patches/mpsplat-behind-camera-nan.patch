@@ -1,0 +1,26 @@
+diff --git a/gsplat/mps/_shaders/projection_ewa_3dgs_fused_bwd.metal b/gsplat/mps/_shaders/projection_ewa_3dgs_fused_bwd.metal
+index ada1a62..767aab6 100644
+--- a/gsplat/mps/_shaders/projection_ewa_3dgs_fused_bwd.metal
++++ b/gsplat/mps/_shaders/projection_ewa_3dgs_fused_bwd.metal
+@@ -116,12 +116,15 @@ kernel void projection_ewa_3dgs_fused_bwd(
+     }
+     v_mean_c.z += v_d;
+ 
+-    // Always run the conics-chain. For depth-culled gauss the forward emits
+-    // conics=(0,0,0); the -conics V conics formula then produces zero
+-    // v_covar2d, and the chain naturally contributes 0 to v_M / v_quats /
+-    // v_scales. The `1/mean_c.z` used by the projection Jacobian is
+-    // safety-clamped via mz_safe to avoid Inf/NaN for those gauss.
+-    {
++    // Conics-chain. For depth-culled gauss (behind the camera) the forward
++    // emits conics=(0,0,0), so v_covar2d and the whole chain are exactly 0.
++    // They must be skipped, not evaluated: with the 1e-12 depth clamp
++    // dj02_dz ~ 2*fx*tx*1e36 overflows float32 and 0 * Inf = NaN would
++    // poison v_means for every gauss behind any camera.
++    const bool has_conic = conics_in[idx * 3 + 0] != 0.0f
++                        || conics_in[idx * 3 + 1] != 0.0f
++                        || conics_in[idx * 3 + 2] != 0.0f;
++    if (has_conic) {
+         // Reconstruct R_q, M, covar_w, covar_c, J for the conic-chain.
+         const float qw_raw = quats[mn_off * 4 + 0];
+         const float qx_raw = quats[mn_off * 4 + 1];

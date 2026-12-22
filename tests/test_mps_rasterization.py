@@ -41,3 +41,26 @@ def test_rasterization_mps_matches_cpu(mode):
     assert (ic - im).abs().max() < 1e-2
     for a, b in zip(gc, gm):
         assert ((a - b).norm() / (a.norm() + 1e-12)) < 5e-3
+
+
+def test_points_behind_the_camera_have_finite_and_unchanged_gradients():
+    """Cameras inside the scene: 0 * Inf in the projection backward used to turn into NaN."""
+    from gsplat import rasterization
+    grads = []
+    for add_behind in (False, True):
+        (m, q, s, o, c), V, K, W, H = _scene("mps")
+        P = [x.detach() for x in (m, q, s, o, c)]
+        if add_behind:
+            back = P[0] * torch.tensor([3.0, 3.0, -1.0], device="mps")   # z = -3 .. -5
+            side = P[0] * torch.tensor([3.0, 3.0, 0.0], device="mps")    # z = 0
+            P = [torch.cat([P[0], back, side])] + [torch.cat([x, x, x]) for x in P[1:]]
+        P = [x.clone().requires_grad_(True) for x in P]
+        img, _, _ = rasterization(means=P[0], quats=P[1], scales=P[2], opacities=P[3], colors=P[4], viewmats=V,
+                                  Ks=K * torch.tensor([[[5.0], [5.0], [1.0]]], device="mps"),
+                                  width=W * 5, height=H * 5, sh_degree=3, packed=False)
+        img.square().mean().backward()
+        grads.append([x.grad.cpu() for x in P])
+    for front, both in zip(*grads):
+        assert torch.isfinite(both).all()
+        assert torch.allclose(front, both[:500], rtol=1e-3, atol=1e-7)
+        assert both[500:].abs().max() == 0
