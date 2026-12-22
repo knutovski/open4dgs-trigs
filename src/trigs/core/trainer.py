@@ -710,6 +710,9 @@ class TrigsTrainingConfig:
     # global iteration); keyed on the local step, every chunk call dropped
     # back to degree 0 for 1000 steps and re-fit view dependence into sh0.
     sh_warmup_step_offset: int = 0
+    # Highest SH band that is trained. With few viewpoints, view-dependent colour
+    # overfits the training cameras; 0 or 1 constrains it.
+    max_sh_degree: int = 3
 
     # De-cohort temporal supports at init (opt-in, both off by default).
     # NPZ/track pipelines that process fixed keyframe blocks leave cohorts of
@@ -1051,7 +1054,7 @@ def _relocation_past_stop(config: TrigsTrainingConfig, step: int) -> bool:
 def _sh_degree_for_step(config: TrigsTrainingConfig, step: int, max_degree: int) -> int:
     """Active SH degree: one band per 1000 cumulative steps, capped."""
     offset = max(int(getattr(config, "sh_warmup_step_offset", 0)), 0)
-    return min((int(step) + offset) // 1000, int(max_degree))
+    return min((int(step) + offset) // 1000, int(max_degree), max(int(config.max_sh_degree), 0))
 
 
 def _motion_residual_magnitude_loss(

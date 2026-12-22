@@ -282,6 +282,10 @@ class TrigsColmapArgs:
     numbered one frame later than the source images.
     """
 
+    gt_cache_size: int = 300
+    """Decoded training photos kept in host RAM. Set it to cameras x frames when
+    memory allows; otherwise photos are decoded again on almost every step."""
+
     mask_cache_size: int = 300
     """LRU cache size for lazy mask tensors."""
 
@@ -1616,7 +1620,7 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
             dataset=dataset,
             n_cameras=n_cameras,
             orig_to_pos=orig_to_pos,
-            cache_size=300,
+            cache_size=args.gt_cache_size,
         )
 
     # Verify the dataset-backed loader matches the actual FreeTimeDataset
