@@ -315,3 +315,16 @@ def test_render_runs_under_the_lock_and_sees_the_swapped_model(
     assert len(seen) == 2
     unchanged = seen[0].shape == seen[1].shape and torch.equal(seen[0], seen[1])
     assert not unchanged
+
+
+def test_playback_rows_match_the_full_deformation(viewer_mod, tmp_path):
+    _snap(tmp_path, 100, seed=0)
+    s = viewer_mod.ViewerTriGS(_cfg(viewer_mod, tmp_path)).splats
+    for frame in range(N_FRAMES):
+        t = s._frame_to_secs(frame)
+        means, quats, _, opacities, _, mask, gamma = s.get_at_time(frame, t)
+        rows, m, q, o, g = s.visible_at(frame, t)
+        assert torch.equal(rows, mask.nonzero().squeeze(-1))
+        for full, part in ((means, m), (quats, q), (opacities, o), (gamma, g)):
+            assert torch.allclose(full[mask], part, atol=1e-6)
+        assert s.visible_at(frame, t)[1] is m  # cached

@@ -40,6 +40,7 @@ Optional overrides:
 
 import argparse
 import sys
+import copy
 import threading
 import time
 from dataclasses import dataclass
@@ -356,6 +357,7 @@ class ConfigTriGS:
     # Performance
     precompute_visibility:    bool = True
     visibility_cache_frames:  int  = 300
+    playback_cache_gb:        float = 12.0
 
     def __post_init__(self):
         # Remember what the user explicitly asked for before the fields are
@@ -1028,6 +1030,35 @@ class SplatsTriGS:
 
         return means_t, quats_t, opacities, gamma
 
+    # Per-row tensors deform() reads.
+    _DEFORM_ROWS = (
+        "means", "quats", "anchors", "log_sig_t", "mu_t", "zeta_br", "zeta_bt",
+        "c0r", "c1r", "c2r", "c0t", "c1t", "c2t", "is_static", "base_opa",
+    )
+
+    @torch.no_grad()
+    def visible_at(self, frame: int, t_sec: float) -> Tuple[torch.Tensor, ...]:
+        """``(rows, means, quats, opacities, gamma)`` of the rows visible at ``t_sec``.
+
+        Playback path: deforms only visible rows and keeps the result per frame
+        (up to ``cfg.playback_cache_gb``). Valid only while no diagnostic
+        control changes the deformation.
+        """
+        key = (int(frame), float(self.cfg.temporal_opacity_threshold), float(self.cfg.base_opacity_threshold))
+        cache = self.__dict__.setdefault("_playback_cache", {})
+        if key in cache:
+            return cache[key]
+        rows = self.visibility_mask(frame, t_sec).nonzero(as_tuple=False).squeeze(-1)
+        sub = copy.copy(self)
+        for name in self._DEFORM_ROWS:
+            setattr(sub, name, getattr(self, name)[rows])
+        out = (rows, *sub.deform(t_sec))
+        size = sum(x.numel() * x.element_size() for x in out)
+        if self.__dict__.get("_playback_bytes", 0) + size <= self.cfg.playback_cache_gb * 1e9:
+            cache[key] = out
+            self._playback_bytes = self.__dict__.get("_playback_bytes", 0) + size
+        return out
+
     def get_at_time(
         self,
         frame: int,
@@ -1335,6 +1366,8 @@ class ViewerTriGS:
         # ── Callbacks ─────────────────────────────────────────────
         @self.frame_slider.on_update
         def _(_):
+            if int(self.frame_slider.value) == self.current_frame:
+                return  # set by playback, which redraws itself
             self.current_frame = int(self.frame_slider.value)
             self._refresh_stats()
             if hasattr(self, "viewer"):
@@ -1615,15 +1648,34 @@ class ViewerTriGS:
             else float(self.dynamic_opacity_floor_slider.value)
         )
 
-        motion_dt_sec = float(self.motion_dt_slider.value) / max(float(self.cfg.fps), 1e-6)
-        motion_disp = self.splats.motion_displacement_over_window(t_sec, motion_dt_sec)
+        # Two full deformations: only when a control actually needs the result.
+        motion_disp = None
+        if float(self.min_motion_slider.value) > 0.0 or str(self.color_mode_dd.value) == "Motion Disp":
+            motion_dt_sec = float(self.motion_dt_slider.value) / max(float(self.cfg.fps), 1e-6)
+            motion_disp = self.splats.motion_displacement_over_window(t_sec, motion_dt_sec)
         self.splats._last_motion_disp = motion_disp
 
-        means, quats, scales, opacities, colors, mask, gamma = self.splats.get_at_time(
-            frame=self.current_frame,
-            t_sec=t_sec,
-            apply_mask=True if learned_handoff else self.mask_cb.value,
+        # Plain playback: no diagnostic control changes deformation or colours.
+        playback = (
+            cohort_mask is None
+            and bool(self.mask_cb.value)
+            and str(self.color_mode_dd.value) == "Normal"
+            and self.splats._dynamic_opacity_floor <= 0.0
+            and not (
+                self.splats._disable_temporal or self.splats._freeze_residual or self.splats._freeze_base
+                or self.splats._freeze_base_rotation or self.splats._freeze_base_translation
+            )
         )
+        rows = None
+        if playback:
+            rows, means, quats, opacities, gamma = self.splats.visible_at(self.current_frame, t_sec)
+            mask = torch.ones(self.splats.N, dtype=torch.bool, device=self.splats.dev)
+        else:
+            means, quats, scales, opacities, colors, mask, gamma = self.splats.get_at_time(
+                frame=self.current_frame,
+                t_sec=t_sec,
+                apply_mask=True if learned_handoff else self.mask_cb.value,
+            )
         visibility_mask = mask
 
         diag_mask = self.splats.diagnostic_filter_mask(
@@ -1639,6 +1691,14 @@ class ViewerTriGS:
             motion_disp=motion_disp,
         )
         mask = mask & diag_mask
+        if rows is not None:
+            keep = diag_mask[rows]
+            if not bool(keep.all()):
+                rows, means, quats, opacities, gamma = (x[keep] for x in (rows, means, quats, opacities, gamma))
+            scales = torch.exp(self.splats.scales[rows])
+            sh0 = self.splats.sh0 if self.splats.sh0.dim() == 3 else self.splats.sh0.unsqueeze(1)
+            colors = torch.cat([sh0[rows], self.splats.shN[rows]], dim=1)
+            mask = torch.ones(len(rows), dtype=torch.bool, device=self.splats.dev)
 
         if cohort_mask is not None:
             if canonical_cohort:
@@ -1692,7 +1752,7 @@ class ViewerTriGS:
         opacities = opacities * self.opacity_slider.value
         # ------------------------------------------------------
 
-        debug_rgb = self.splats.diagnostic_colors(
+        debug_rgb = None if playback else self.splats.diagnostic_colors(
             str(self.color_mode_dd.value),
             gamma=gamma,
         )
@@ -1707,11 +1767,12 @@ class ViewerTriGS:
                     self.background_color.value, dtype=np.float32
                 ) / 255.0
                 return np.broadcast_to(background, (H, W, 3)).copy()
-            means    = means[mask]
-            quats    = quats[mask]
-            scales   = scales[mask]
-            opacities= opacities[mask]
-            colors   = colors[mask]
+            if not playback:  # the playback path already holds only visible rows
+                means    = means[mask]
+                quats    = quats[mask]
+                scales   = scales[mask]
+                opacities= opacities[mask]
+                colors   = colors[mask]
 
         rast_mode = "antialiased" if self.cfg.antialiased else "classic"
         # Clamp sh_degree to what's actually present in the colors tensor
@@ -1726,7 +1787,10 @@ class ViewerTriGS:
             device=self.dev,
             dtype=torch.float32,
         ) / 255.0)[None]  # [C=1, 3]: gsplat 1.5.3 expects one background per camera
-        render_colors, _, _ = rasterization(
+        # macOS port: mpsplat's Metal rasterizer takes no background and silently
+        # falls back to its slow reference implementation; composite it here.
+        on_mps = str(self.dev).startswith("mps")
+        render_colors, render_alphas, _ = rasterization(
             means      = means,
             quats      = quats,
             scales     = scales,
@@ -1740,10 +1804,12 @@ class ViewerTriGS:
             near_plane = self.cfg.near_plane,
             far_plane  = self.cfg.far_plane,
             # macOS port: mpsplat implements only packed=False on MPS.
-            packed     = self.cfg.packed and not str(self.dev).startswith("mps"),
+            packed     = self.cfg.packed and not on_mps,
             rasterize_mode = rast_mode,
-            backgrounds    = background,
+            backgrounds    = None if on_mps else background,
         )
+        if on_mps:
+            render_colors = render_colors[..., :3] + (1.0 - render_alphas) * background[:, None, None, :]
 
         return render_colors[0, ..., :3].clamp(0, 1).cpu().numpy()
 
@@ -1965,14 +2031,22 @@ class ViewerTriGS:
             ).start()
 
         last_tick = time.time()
+        last_stats = 0.0
         try:
             while True:
                 if self.auto_play:
                     now = time.time()
-                    if now - last_tick >= 1.0 / max(self.play_speed, 1):
-                        self.current_frame = (self.current_frame + 1) % self.cfg.total_frames
+                    # Follow the clock: a slow renderer drops frames instead of
+                    # playing in slow motion.
+                    steps = int((now - last_tick) * max(self.play_speed, 1))
+                    if steps > 0:
+                        # After a pause or a long stall, continue with the next frame.
+                        steps = steps if now - last_tick < 1.0 else 1
+                        self.current_frame = (self.current_frame + steps) % self.cfg.total_frames
                         self.frame_slider.value = self.current_frame
-                        self._refresh_stats()
+                        if now - last_stats >= 1.0:
+                            self._refresh_stats()
+                            last_stats = now
                         self.viewer.rerender(None)
                         last_tick = now
                 time.sleep(0.01)
