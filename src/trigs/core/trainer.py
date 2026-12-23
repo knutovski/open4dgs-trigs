@@ -29,6 +29,7 @@ to the paper's ``ν`` (translation coefficient); ``ω`` is the same.
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import dataclasses
@@ -384,6 +385,12 @@ class TrigsTrainingConfig:
     extra_views_dir: Optional[str] = None
     lambda_extra_views: float = 1.0
     extra_views_start_step: int = 0
+    # OPT-IN: JSON with a box {"axes": 3 unit rows, "offset": [3], "min": [3], "max": [3]}; a point x
+    # is inside when min < axes @ x + offset < max. Dynamic rows whose mean leaves the box are made
+    # transparent every dynamic_zone_every steps, so relocation recycles them. Walls and ceiling can
+    # then only be explained by static rows: performers cannot be painted onto them as moving ghosts.
+    dynamic_zone_json: Optional[str] = None
+    dynamic_zone_every: int = 100
     # Composite the render over a constant background and supervise the full
     # frame, instead of substituting GT outside the mask (which zeroes the
     # gradient there). Restores photometric pressure on out-of-mask mass and
@@ -1258,6 +1265,21 @@ def _copy_relocation_flags_same_pool(
 # =============================================================================
 
 @torch.no_grad()
+def _fade_dynamic_outside_zone(params: dict, zone: Mapping[str, Tensor], alpha: float = 1e-3) -> int:
+    """Make dynamic rows outside the box transparent; returns the number of rows newly faded."""
+    means = params["means"].data
+    q = means @ zone["axes"].T + zone["offset"]
+    outside = ~((q > zone["min"]) & (q < zone["max"])).all(dim=-1)
+    if "is_static" in params:
+        outside &= params["is_static"].data.reshape(-1) <= 0.5
+    level = math.log(alpha / (1.0 - alpha))
+    opacities = params["opacities"].data
+    rows = outside & (opacities.reshape(outside.shape[0], -1)[:, 0] > level)
+    opacities[rows] = level
+    return int(rows.sum().item())
+
+
+@torch.no_grad()
 def _enforce_relocation_class_invariants(params: dict) -> int:
     """Returns the number of rows demoted dynamic -> static.
 
@@ -1954,6 +1976,8 @@ class TrigsTrainer:
         # their share by frame weight and draw their frames with the same weights.
         if config.extra_views_dir:
             raise ValueError("extra_views_dir is not supported with temporal chunks")
+        if config.dynamic_zone_json:
+            raise ValueError("dynamic_zone_json is not supported with temporal chunks")
         fast_weights: Optional[List[float]] = None
         fast_mask_global: Optional[Tensor] = None
         fast_visits = float(getattr(config, "frame_sampling_fast_visits", 0.0))
@@ -4987,6 +5011,17 @@ class TrigsTrainer:
         if n_views <= 0:
             raise ValueError("Expected at least one camera/view for training")
 
+        dynamic_zone = None
+        if config.dynamic_zone_json:
+            with open(config.dynamic_zone_json) as fh:
+                dynamic_zone = {
+                    k: torch.tensor(v, dtype=torch.float32, device=self.device) for k, v in json.load(fh).items()
+                }
+            n_faded = _fade_dynamic_outside_zone(params, dynamic_zone)
+            if config.verbose:
+                print(f"  Dynamic zone: {config.dynamic_zone_json}, every {config.dynamic_zone_every} steps; "
+                      f"{n_faded:,} dynamic rows outside at start")
+
         extra_views = None
         if config.extra_views_dir and config.lambda_extra_views > 0.0:
             if config.masked_rgb_loss:
@@ -5923,6 +5958,10 @@ class TrigsTrainer:
 
             # Re-pin static rows and enforce class invariants as a final hard clamp
             # after relocation/static-convert.
+            if dynamic_zone is not None and (
+                step_completed % max(int(config.dynamic_zone_every), 1) == 0 or step_completed == config.n_steps
+            ):
+                _fade_dynamic_outside_zone(params, dynamic_zone)
             self._pin_static_background_rows(params, config, n_frames)
             if _enforce_relocation_class_invariants(params) > 0:
                 # Demoted rows are now active at every t but still filed under
