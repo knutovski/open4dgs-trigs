@@ -377,6 +377,13 @@ class TrigsTrainingConfig:
     # background, dark clothes and walls can be explained by leaving a hole, which
     # shows from every other viewpoint. Not for scenes with open sky or alpha GT.
     random_background: bool = False
+    # OPT-IN: directory with extra supervision views (see trigs.io.extra_views), e.g. repaired
+    # renders from positions no camera filmed. Each step from extra_views_start_step on adds one
+    # such view of the sampled frame. lambda_extra_views is relative to ONE real camera of the
+    # batch (1.0 = same weight). They add no image-space relocation cue. Unchunked, unmasked only.
+    extra_views_dir: Optional[str] = None
+    lambda_extra_views: float = 1.0
+    extra_views_start_step: int = 0
     # Composite the render over a constant background and supervise the full
     # frame, instead of substituting GT outside the mask (which zeroes the
     # gradient there). Restores photometric pressure on out-of-mask mass and
@@ -1945,6 +1952,8 @@ class TrigsTrainer:
         # normal visits follow how many windows' supervised spans contain each frame. The extra
         # steps join the run's budget (before rounds/cycles are derived from it); chunk calls get
         # their share by frame weight and draw their frames with the same weights.
+        if config.extra_views_dir:
+            raise ValueError("extra_views_dir is not supported with temporal chunks")
         fast_weights: Optional[List[float]] = None
         fast_mask_global: Optional[Tensor] = None
         fast_visits = float(getattr(config, "frame_sampling_fast_visits", 0.0))
@@ -4978,6 +4987,17 @@ class TrigsTrainer:
         if n_views <= 0:
             raise ValueError("Expected at least one camera/view for training")
 
+        extra_views = None
+        if config.extra_views_dir and config.lambda_extra_views > 0.0:
+            if config.masked_rgb_loss:
+                raise ValueError("extra_views_dir does not support masked_rgb_loss")
+            from ..io.extra_views import ExtraViews
+            extra_views = ExtraViews(config.extra_views_dir, self.device, n_frames, seed=max(train_seed, 0))
+            if config.verbose:
+                print(f"  Extra views: {len(extra_views)} on {len(extra_views.by_frame)} frames from "
+                      f"{config.extra_views_dir}, weight {config.lambda_extra_views:g} of one camera, "
+                      f"from step {config.extra_views_start_step}")
+
         holdout_views = sorted({int(v) for v in getattr(config, "holdout_views", ())})
         bad_holdout = [v for v in holdout_views if not (0 <= v < n_views)]
         if bad_holdout:
@@ -5408,6 +5428,26 @@ class TrigsTrainer:
                         "n_total": cam_info["n_total"],
                     }
                 del render_colors, render_alphas, cam_info, cam_loss
+
+            extra_idx = (
+                extra_views.draw(frame_idx)
+                if extra_views is not None and step >= config.extra_views_start_step else None
+            )
+            if extra_idx is not None:
+                ex_colors, ex_alphas, _, _ = self._render(
+                    params, extra_views.cameras, extra_idx, float(frame_idx) / max(config.fps, 1e-6),
+                    sh_degree, config, step=step,
+                )
+                device_synchronize()
+                # Empty params: extra views are in model colours, no camera appearance applies.
+                ex_rgb, _, _ = self._photometric_losses(
+                    {}, ex_colors, ex_alphas, extra_views.target(extra_idx, self.device), None, frame_idx, 0, config,
+                )
+                if ex_rgb.requires_grad:
+                    (config.lambda_extra_views * config.lambda_render * ex_rgb / n_group).backward()
+                if writer is not None and config.tb_log_every > 0 and step % config.tb_log_every == 0:
+                    writer.add_scalar("loss/extra_view", float(ex_rgb.detach()), step)
+                del ex_colors, ex_alphas, ex_rgb
 
             gamma = gamma / float(n_group)
             rgb_loss = torch.tensor(rgb_loss_sum / n_group)
