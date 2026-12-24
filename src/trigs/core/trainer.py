@@ -385,6 +385,22 @@ class TrigsTrainingConfig:
     extra_views_dir: Optional[str] = None
     lambda_extra_views: float = 1.0
     extra_views_start_step: int = 0
+    # Views per step. Entries marked "static" in views.json (photos of the empty scene, e.g. a walk
+    # around the room) are drawn at every frame and render static rows only.
+    extra_views_per_step: int = 1
+    # OPT-IN: foreground labels <root>/<camera>/<frame>.png at training size (0 background,
+    # 255 moving subject, 128 ignore), camera folders and frames in sorted order. Dynamic rows alone
+    # must then be opaque on the subject and transparent elsewhere: they cannot explain background,
+    # static rows cannot explain the subject. Costs one extra render per camera and step.
+    dynamic_labels_root: Optional[str] = None
+    lambda_dynamic_labels: float = 0.5
+    # False: dynamic rows have one colour for all directions. With few cameras, view-dependent
+    # colour lets every camera paint its own picture on a wrong surface.
+    dynamic_view_dependent: bool = True
+    # Share of dynamic rows left out at random in each training render (the others get 1/(1-p) of
+    # their opacity). With few cameras, colours hidden in half-transparent layers fit every training
+    # view and fall apart from new ones; each row then has to be right on its own. 0 = off.
+    dynamic_dropout: float = 0.0
     # OPT-IN: JSON with a box {"axes": 3 unit rows, "offset": [3], "min": [3], "max": [3]}; a point x
     # is inside when min < axes @ x + offset < max. Dynamic rows whose mean leaves the box are made
     # transparent every dynamic_zone_every steps, so relocation recycles them. Walls and ceiling can
@@ -1063,6 +1079,20 @@ def _relocation_past_stop(config: TrigsTrainingConfig, step: int) -> bool:
     """True once the global schedule passes relocate_stop_frac."""
     stop = float(getattr(config, "relocate_stop_frac", 1.0))
     return stop < 1.0 and _lr_schedule_progress(config, step) >= stop
+
+
+def _drop_dynamic(opacity: Tensor, static: Tensor, p: float) -> Tensor:
+    """Remove a random share ``p`` of the non-static rows and scale the opacity of the rest by 1/(1-p)."""
+    kept = torch.rand_like(opacity) >= p
+    scaled = torch.clamp(opacity / (1.0 - p), max=1.0)
+    return torch.where(static, opacity, torch.where(kept, scaled, torch.full_like(opacity, 1e-10)))
+
+
+def _dynamic_label_loss(alpha: Tensor, label: Tensor) -> Tensor:
+    """Mean |alpha - subject| over the labelled pixels; ``label`` uint8 [H, W]: 0, 255 or 128 (ignore)."""
+    alpha = alpha.reshape(label.shape)
+    known = label != 128
+    return ((alpha - (label > 128).float()).abs() * known).sum() / label.numel()
 
 
 def _sh_degree_for_step(config: TrigsTrainingConfig, step: int, max_degree: int) -> int:
@@ -1974,8 +2004,8 @@ class TrigsTrainer:
         # normal visits follow how many windows' supervised spans contain each frame. The extra
         # steps join the run's budget (before rounds/cycles are derived from it); chunk calls get
         # their share by frame weight and draw their frames with the same weights.
-        if config.extra_views_dir:
-            raise ValueError("extra_views_dir is not supported with temporal chunks")
+        if config.extra_views_dir or config.dynamic_labels_root:
+            raise ValueError("extra_views_dir and dynamic_labels_root are not supported with temporal chunks")
         if config.dynamic_zone_json:
             raise ValueError("dynamic_zone_json is not supported with temporal chunks")
         fast_weights: Optional[List[float]] = None
@@ -3309,8 +3339,14 @@ class TrigsTrainer:
         sh_degree: int,
         config: TrigsTrainingConfig,
         step: int | None = None,
+        rows: str = "all",
+        dropout: float = 0.0,
     ) -> tuple[Tensor, Tensor, Tensor, Dict]:
+        """``rows``: "all", or only the "static" / "dynamic" ones (unchunked params with ``is_static``)."""
         active_idx = self._active_idx_for_time(params, t, config, step=step)
+        if rows != "all":
+            static = params["is_static"].detach().reshape(-1)[active_idx] > 0.5
+            active_idx = active_idx[static if rows == "static" else ~static]
         if active_idx.numel() == 0:
             # gsplat 1.5.3 divides means.numel() by N * 3 in its native
             # projection launcher before checking N == 0, causing SIGFPE.
@@ -3357,11 +3393,15 @@ class TrigsTrainer:
         if base_opa.dim() == 1:
             base_opa = base_opa.unsqueeze(-1)
         effective_opa = torch.clamp(base_opa * gamma, min=1e-10).squeeze(-1)
+        if dropout > 0.0:
+            effective_opa = _drop_dynamic(effective_opa, render_params["is_static"].detach().reshape(-1) > 0.5, dropout)
 
         scales = torch.exp(render_params["scales"])
         sh0 = render_params["sh0"]
         shN = render_params.get("shN")
         if sh_degree > 0 and shN is not None:
+            if not config.dynamic_view_dependent and "is_static" in render_params:
+                shN = shN * (render_params["is_static"].detach().reshape(-1, 1, 1) > 0.5)
             colors = torch.cat([sh0.unsqueeze(1), shN], dim=1)
         else:
             colors = sh0.unsqueeze(1)
@@ -5033,6 +5073,13 @@ class TrigsTrainer:
                       f"{config.extra_views_dir}, weight {config.lambda_extra_views:g} of one camera, "
                       f"from step {config.extra_views_start_step}")
 
+        dynamic_labels = None
+        if config.dynamic_labels_root and config.lambda_dynamic_labels > 0.0:
+            from ..io.dynamic_labels import DynamicLabels
+            dynamic_labels = DynamicLabels(config.dynamic_labels_root, len(cameras.viewmats), n_frames)
+            if config.verbose:
+                print(f"  Dynamic labels: {config.dynamic_labels_root}, weight {config.lambda_dynamic_labels:g}")
+
         holdout_views = sorted({int(v) for v in getattr(config, "holdout_views", ())})
         bad_holdout = [v for v in holdout_views if not (0 <= v < n_views)]
         if bad_holdout:
@@ -5417,6 +5464,7 @@ class TrigsTrainer:
 
                 render_colors, render_alphas, cam_gamma, cam_info = self._render(
                     params, cameras, cam_idx, t, sh_degree, config, step=step,
+                    dropout=float(config.dynamic_dropout),
                 )
                 device_synchronize()
 
@@ -5443,6 +5491,16 @@ class TrigsTrainer:
                 )
                 if cam_loss.requires_grad:
                     (cam_loss / n_group).backward()
+                if dynamic_labels is not None:
+                    _, dyn_alpha, _, _ = self._render(
+                        params, cameras, cam_idx, t, 0, config, step=step, rows="dynamic",
+                    )
+                    lab_loss = _dynamic_label_loss(dyn_alpha[0], dynamic_labels.get(cam_idx, frame_idx, self.device))
+                    if lab_loss.requires_grad:
+                        (config.lambda_dynamic_labels * lab_loss / n_group).backward()
+                    if group_i == 0 and writer is not None and config.tb_log_every > 0 and step % config.tb_log_every == 0:
+                        writer.add_scalar("loss/dynamic_labels", float(lab_loss.detach()), step)
+                    del dyn_alpha, lab_loss
 
                 relocation_strategy.accumulate_2d(
                     reloc_state, cam_info, batch_size=n_group,
@@ -5464,19 +5522,26 @@ class TrigsTrainer:
                     }
                 del render_colors, render_alphas, cam_info, cam_loss
 
-            extra_idx = (
-                extra_views.draw(frame_idx)
-                if extra_views is not None and step >= config.extra_views_start_step else None
-            )
-            if extra_idx is not None:
+            for _ in range(
+                max(int(config.extra_views_per_step), 1)
+                if extra_views is not None and step >= config.extra_views_start_step else 0
+            ):
+                extra_idx = extra_views.draw(frame_idx)
+                if extra_idx is None:
+                    break
                 ex_colors, ex_alphas, _, _ = self._render(
                     params, extra_views.cameras, extra_idx, float(frame_idx) / max(config.fps, 1e-6),
-                    sh_degree, config, step=step,
+                    sh_degree, config, step=step, rows="static" if extra_views.static[extra_idx] else "all",
                 )
                 device_synchronize()
+                ex_target = extra_views.target(extra_idx, self.device)
+                ex_valid = extra_views.valid(extra_idx, self.device)
+                if ex_valid is not None:
+                    ex_colors = torch.where(ex_valid, ex_colors, ex_target)
+                    ex_alphas = torch.where(ex_valid, ex_alphas, torch.ones_like(ex_alphas))
                 # Empty params: extra views are in model colours, no camera appearance applies.
                 ex_rgb, _, _ = self._photometric_losses(
-                    {}, ex_colors, ex_alphas, extra_views.target(extra_idx, self.device), None, frame_idx, 0, config,
+                    {}, ex_colors, ex_alphas, ex_target, None, frame_idx, 0, config,
                 )
                 if ex_rgb.requires_grad:
                     (config.lambda_extra_views * config.lambda_render * ex_rgb / n_group).backward()
