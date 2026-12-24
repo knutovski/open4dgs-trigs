@@ -394,6 +394,9 @@ class TrigsTrainingConfig:
     # static rows cannot explain the subject. Costs one extra render per camera and step.
     dynamic_labels_root: Optional[str] = None
     lambda_dynamic_labels: float = 0.5
+    # OPT-IN: same layout, 255 where a photo must not be used for colour (e.g. a subject smeared by
+    # motion blur). The labels above still apply there.
+    photo_ignore_root: Optional[str] = None
     # False: dynamic rows have one colour for all directions. With few cameras, view-dependent
     # colour lets every camera paint its own picture on a wrong surface.
     dynamic_view_dependent: bool = True
@@ -1079,6 +1082,15 @@ def _relocation_past_stop(config: TrigsTrainingConfig, step: int) -> bool:
     """True once the global schedule passes relocate_stop_frac."""
     stop = float(getattr(config, "relocate_stop_frac", 1.0))
     return stop < 1.0 and _lr_schedule_progress(config, step) >= stop
+
+
+def _ignore_photo(colors: Tensor, alphas: Tensor, photo: Tensor, ignore: Tensor, params, cam_idx: int) -> tuple[Tensor, Tensor]:
+    """Replace the ignored pixels of a render by what makes the photo loss zero there."""
+    target = photo
+    if "cam_gain" in params:
+        target = (photo - params["cam_bias"][cam_idx].detach()) / params["cam_gain"][cam_idx].detach()
+    ignore = ignore[None, ..., None]
+    return torch.where(ignore, target[None], colors), torch.where(ignore, torch.ones_like(alphas), alphas)
 
 
 def _drop_dynamic(opacity: Tensor, static: Tensor, p: float) -> Tensor:
@@ -2004,8 +2016,8 @@ class TrigsTrainer:
         # normal visits follow how many windows' supervised spans contain each frame. The extra
         # steps join the run's budget (before rounds/cycles are derived from it); chunk calls get
         # their share by frame weight and draw their frames with the same weights.
-        if config.extra_views_dir or config.dynamic_labels_root:
-            raise ValueError("extra_views_dir and dynamic_labels_root are not supported with temporal chunks")
+        if config.extra_views_dir or config.dynamic_labels_root or config.photo_ignore_root:
+            raise ValueError("extra_views_dir, dynamic_labels_root and photo_ignore_root are not supported with temporal chunks")
         if config.dynamic_zone_json:
             raise ValueError("dynamic_zone_json is not supported with temporal chunks")
         fast_weights: Optional[List[float]] = None
@@ -4096,7 +4108,12 @@ class TrigsTrainer:
                 config,
                 step=step,
             )
-            pred = _as_float_rgb01(render_colors[0].detach(), clamp=config.psnr_clamp_rgb)
+            pred = render_colors[0].detach()
+            if "cam_gain" in params:
+                # As in the training loss. Without it the score is capped by the learned
+                # colour correction and falls while the model still improves.
+                pred = pred * params["cam_gain"][cam_idx].detach() + params["cam_bias"][cam_idx].detach()
+            pred = _as_float_rgb01(pred, clamp=config.psnr_clamp_rgb)
             gt = _as_float_rgb01(gt_images_per_frame[frame_idx][cam_idx].to(self.device),
                                   clamp=config.psnr_clamp_rgb)
 
@@ -5080,6 +5097,13 @@ class TrigsTrainer:
             if config.verbose:
                 print(f"  Dynamic labels: {config.dynamic_labels_root}, weight {config.lambda_dynamic_labels:g}")
 
+        photo_ignore = None
+        if config.photo_ignore_root:
+            from ..io.dynamic_labels import DynamicLabels
+            photo_ignore = DynamicLabels(config.photo_ignore_root, len(cameras.viewmats), n_frames)
+            if config.verbose:
+                print(f"  Photo ignore: {config.photo_ignore_root}")
+
         holdout_views = sorted({int(v) for v in getattr(config, "holdout_views", ())})
         bad_holdout = [v for v in holdout_views if not (0 <= v < n_views)]
         if bad_holdout:
@@ -5480,8 +5504,14 @@ class TrigsTrainer:
                         f"render={tuple(render_colors[0].shape)}, gt={tuple(cam_gt_rgb.shape)}"
                     )
 
+                loss_colors, loss_alphas = render_colors, render_alphas
+                if photo_ignore is not None:
+                    loss_colors, loss_alphas = _ignore_photo(
+                        render_colors, render_alphas, cam_gt_rgb,
+                        photo_ignore.get(cam_idx, frame_idx, self.device) > 127, params, cam_idx,
+                    )
                 cam_rgb, cam_alpha_out, cam_alpha_mask = self._photometric_losses(
-                    params, render_colors, render_alphas, cam_gt_rgb,
+                    params, loss_colors, loss_alphas, cam_gt_rgb,
                     gt_alphas_per_frame, frame_idx, cam_idx, config,
                 )
                 cam_loss = (

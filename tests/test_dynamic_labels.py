@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from trigs.core.trainer import _drop_dynamic, _dynamic_label_loss
+from trigs.core.trainer import _drop_dynamic, _dynamic_label_loss, _ignore_photo
 from trigs.io.dynamic_labels import DynamicLabels
 from trigs.io.extra_views import ExtraViews
 
@@ -57,3 +57,21 @@ def test_dropout_only_dynamic_rows():
     assert 0.2 < float((dyn < 1e-6).float().mean()) < 0.3
     assert float(dyn.max()) == pytest.approx(0.4 / 0.75)
     assert float(dyn.mean()) == pytest.approx(0.4, abs=0.02)
+
+
+def test_ignored_photo_pixels_cost_nothing():
+    torch.manual_seed(0)
+    photo = torch.rand(16, 16, 3)
+    colors = photo[None].clone()
+    colors[:, :, 8:] = 0.0
+    colors.requires_grad_(True)
+    alphas = torch.ones(1, 16, 16, 1) * 0.5
+    ignore = torch.zeros(16, 16, dtype=torch.bool)
+    ignore[:, 8:] = True
+    params = {"cam_gain": torch.tensor([[1.2, 1.0, 0.9]]), "cam_bias": torch.tensor([[-0.05, 0.0, 0.02]])}
+    out, alpha = _ignore_photo(colors, alphas, photo, ignore, params, 0)
+    seen = out[0] * params["cam_gain"][0] + params["cam_bias"][0]
+    assert torch.allclose(seen[:, 8:], photo[:, 8:], atol=1e-5)
+    assert torch.equal(out[0, :, :8], colors[0, :, :8]) and bool((alpha[0, :, 8:] == 1).all())
+    out.sum().backward()
+    assert colors.grad[:, :, 8:].abs().sum() == 0
