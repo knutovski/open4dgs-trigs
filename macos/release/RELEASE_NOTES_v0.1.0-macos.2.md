@@ -44,12 +44,12 @@ Whole take (423 frames, 17 s) as one model: four sections of 111 frames, joined 
 - Test suites: open4dgs-trigs 288 passed, 5 failed, 3 skipped, on the CPU and on MPS (29 Dec 2026); the 5 failures are known issues of the upstream tests, listed in MACOS.md; open4dgs-core 246 passed.
 
 ## Known limitations
-- Sub-frame sync from video failed on this capture: motion of about 0.4 px per frame is below the calibration error.
+- Sub-frame sync from video (`calculate-sync.py`) failed on the first take (122 frames): motion of about 0.4 px per frame is below the calibration error. The time alignment in the table above was done with a separate script that is not included.
 - 360 cameras are used as perspective views; panoramas are not trained directly.
 - **Viewpoints between the cameras:** with cameras 3 to 8 m apart (estimated scale), the players break up into fragments away from the camera positions. At a camera the image is good; about 15 cm to the side is usable, from about 60 cm nearby players fall apart. More points and longer training did not change this. The static room is not affected.
 - Sections that were trained independently show a colour step when joined (see MACOS.md, section 5).
 - An interrupted training run cannot be resumed.
-- `dynamic-zone-json`, `extra-views-dir` and `photo-ignore-root` do not work with chunked training.
+- `dynamic-zone-json`, `extra-views-dir`, `dynamic-labels-root` and `photo-ignore-root` do not work with chunked training.
 - Regularisation weights are averaged over all primitives, so long sequences are regularised more weakly per primitive. Raising them (together with the relocation interval) improved a 53-frame test capture from 25.0 to 25.6 dB on the moving person.
 
 ## Assets
