@@ -1,0 +1,48 @@
+Rasterizer backward: stay inside the tile's range (empty tiles got another tile's gradients).
+Shader part of https://github.com/zacsmms/mpsplat/pull/3 by Zhiheng Jiang (jzh001), Apache-2.0. Tests of the pull request are left out.
+
+diff --git a/gsplat/mps/_shaders/rasterize_to_pixels_2dgs_bwd.metal b/gsplat/mps/_shaders/rasterize_to_pixels_2dgs_bwd.metal
+index cbcce3f..7e710f9 100644
+--- a/gsplat/mps/_shaders/rasterize_to_pixels_2dgs_bwd.metal
++++ b/gsplat/mps/_shaders/rasterize_to_pixels_2dgs_bwd.metal
+@@ -102,7 +102,9 @@ kernel void rasterize_to_pixels_2dgs_bwd(
+     float       T = T_final;
+     float       buffer_color[CDIM]  = {0.0f, 0.0f, 0.0f};
+     float       buffer_normal[3]    = {0.0f, 0.0f, 0.0f};
+-    const int   bin_final = last_ids[pix_base];
++    // Stay inside this tile's range: an empty tile has last_ids == 0, which
++    // would otherwise replay another tile's Gaussians (CUDA loops over the range).
++    const int   bin_final = min(last_ids[pix_base], range_end - 1);
+ 
+     const float v_render_c[CDIM] = {
+         v_render_colors[pix_base * CDIM + 0],
+diff --git a/gsplat/mps/_shaders/rasterize_to_pixels_3dgs_bwd.metal b/gsplat/mps/_shaders/rasterize_to_pixels_3dgs_bwd.metal
+index 1580252..e647d87 100644
+--- a/gsplat/mps/_shaders/rasterize_to_pixels_3dgs_bwd.metal
++++ b/gsplat/mps/_shaders/rasterize_to_pixels_3dgs_bwd.metal
+@@ -86,7 +86,9 @@ kernel void rasterize_to_pixels_3dgs_bwd(
+     const float T_final = 1.0f - render_alphas[pix_base];
+     float       T = T_final;
+     float       buffer[CDIM] = {0.0f, 0.0f, 0.0f};
+-    const int   bin_final = last_ids[pix_base];
++    // Stay inside this tile's range: an empty tile has last_ids == 0, which
++    // would otherwise replay another tile's Gaussians (CUDA loops over the range).
++    const int   bin_final = min(last_ids[pix_base], range_end - 1);
+ 
+     // Upstream gradient for this pixel.
+     const float v_render_c[CDIM] = {
+diff --git a/gsplat/mps/_shaders/rasterize_to_pixels_eval3d_bwd.metal b/gsplat/mps/_shaders/rasterize_to_pixels_eval3d_bwd.metal
+index ce872ae..71aa1a8 100644
+--- a/gsplat/mps/_shaders/rasterize_to_pixels_eval3d_bwd.metal
++++ b/gsplat/mps/_shaders/rasterize_to_pixels_eval3d_bwd.metal
+@@ -195,7 +195,9 @@ kernel void rasterize_to_pixels_eval3d_bwd(
+     const float T_final = 1.0f - render_alphas[pix_base];
+     float       T = T_final;
+     float       buffer_color[CDIM] = {0.0f, 0.0f, 0.0f};
+-    const int   bin_final = last_ids[pix_base];
++    // Stay inside this tile's range: an empty tile has last_ids == 0, which
++    // would otherwise replay another tile's Gaussians (CUDA loops over the range).
++    const int   bin_final = min(last_ids[pix_base], range_end - 1);
+ 
+     const float v_render_c[CDIM] = {
+         v_render_colors[pix_base * CDIM + 0],

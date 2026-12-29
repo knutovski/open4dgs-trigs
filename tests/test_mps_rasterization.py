@@ -64,3 +64,20 @@ def test_points_behind_the_camera_have_finite_and_unchanged_gradients():
         assert torch.isfinite(both).all()
         assert torch.allclose(front, both[:500], rtol=1e-3, atol=1e-7)
         assert both[500:].abs().max() == 0
+
+
+def test_empty_tile_gets_no_gradient():
+    """A loss on a tile without any Gaussian must not reach Gaussians of other tiles
+    (mpsplat pull request 3, macos/patches/mpsplat-empty-tile-gradients.patch)."""
+    from gsplat import rasterization
+
+    means = torch.tensor([[-0.28125, -0.75, 2.0]], device="mps", requires_grad=True)  # pixel (23, 8), tile (1, 0)
+    opacities = torch.full((1,), 0.8, device="mps", requires_grad=True)
+    img, _, _ = rasterization(
+        means=means, quats=torch.tensor([[1.0, 0, 0, 0]], device="mps"), scales=torch.full((1, 3), 0.06, device="mps"),
+        opacities=opacities, colors=torch.full((1, 3), 0.5, device="mps"), viewmats=torch.eye(4, device="mps")[None],
+        Ks=torch.tensor([[[64.0, 0, 32], [0, 64.0, 32], [0, 0, 1]]], device="mps"), width=64, height=64, packed=False)
+    corner = img[0, :16, :16]
+    assert float(img.sum()) > 0 and float(corner.abs().max()) == 0
+    corner.sum().backward()
+    assert float(means.grad.abs().max()) == 0 and float(opacities.grad.abs().max()) == 0

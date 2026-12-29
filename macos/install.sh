@@ -24,9 +24,10 @@ if [ -n "$REL" ]; then
 fi
 [ -d mpsplat ] || git clone https://github.com/zacsmms/mpsplat
 git -C mpsplat checkout -q "$MPSPLAT_COMMIT"
-# Fix for cameras inside the scene (NaN gradients for points behind the camera); no-op when already applied.
-MPSPLAT_PATCH="$PWD/open4dgs-trigs/macos/patches/mpsplat-behind-camera-nan.patch"
-git -C mpsplat apply --reverse --check "$MPSPLAT_PATCH" 2>/dev/null || git -C mpsplat apply "$MPSPLAT_PATCH"
+# Fixes for the Metal backward kernels (NaN gradients behind the camera, gradients of empty tiles); no-op when applied.
+for MPSPLAT_PATCH in "$PWD"/open4dgs-trigs/macos/patches/mpsplat-*.patch; do
+  git -C mpsplat apply --reverse --check "$MPSPLAT_PATCH" 2>/dev/null || git -C mpsplat apply "$MPSPLAT_PATCH"
+done
 uv pip install --python $PY "torch==2.15.0" "torchvision==0.29.2"
 uv pip install --python $PY -e ./mpsplat                  # provides the "gsplat" package (Metal kernels)
 uv pip install --python $PY --no-deps -e ./open4dgs-trigs
