@@ -34,6 +34,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from trigs.core.temporal_hierarchy import direct_temporal_active_idx
+from trigs.core.time_window import apply_window, window_weight
 from trigs.core.trainer import TrigsTrainer, TrigsTrainingConfig
 
 log = logging.getLogger(__name__)
@@ -271,6 +272,8 @@ def main(args: ExportArgs | None = None) -> None:
     config.fps = fps
     _log_checkpoint_summary(ckpt, params, n_frames, fps, args.start_frame)
 
+    window_ramp = float(ckpt.get("window_ramp", 0.0))
+
     trainer = TrigsTrainer(device=device)
 
     cull = bool(args.apply_temporal_cull and config.temporal_active_cull)
@@ -293,6 +296,9 @@ def main(args: ExportArgs | None = None) -> None:
             if base_opa.dim() == 1:
                 base_opa = base_opa.unsqueeze(-1)
             eff_opa = (base_opa * gamma).squeeze(-1)
+            if "window" in params:
+                weight = window_weight(params["window"], window_ramp, t)
+                eff_opa = apply_window(eff_opa, weight)
 
             active_mask = eff_opa > args.active_opacity_thresh
             if cull:

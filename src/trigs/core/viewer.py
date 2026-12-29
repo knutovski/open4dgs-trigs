@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from trigs.compat.device import resolve_device, empty_cache, is_oom_error  # macOS port
+from trigs.core.time_window import apply_window, window_weight
 import torch.nn.functional as F
 import viser
 from gsplat.rendering import rasterization
@@ -484,6 +485,10 @@ class SplatsTriGS:
         else:
             self.is_static = torch.zeros(self.N, dtype=torch.bool, device=self.dev)
 
+        # Joined checkpoints: rows limited to a time window (trigs.core.time_window).
+        self.window = _load("window") if "window" in splats else None
+        self.window_ramp = float(ckpt.get("window_ramp", 0.0))
+
         if "dynamic_protect" in splats:
             self.dynamic_protect = _load("dynamic_protect").reshape(-1) > 0.5
         else:
@@ -751,6 +756,10 @@ class SplatsTriGS:
 
         if hasattr(self, "is_static"):
             g = torch.where(self.is_static, torch.ones_like(g), g)
+        # Rows outside their window are hidden; deform() applies the fade.
+        window = getattr(self, "window", None)
+        if window is not None:
+            g = g * (window_weight(window, self.window_ramp, t_sec) > 0.0)
         return g
 
     def visibility_mask(self, frame: int, t_sec: float) -> torch.Tensor:
@@ -1026,14 +1035,20 @@ class SplatsTriGS:
                 base_opa.clamp_min(opacity_floor),
                 base_opa,
             )
-        opacities = (base_opa * gamma).clamp(min=1e-6)                # [N]
+        opacities = base_opa * gamma
+        window = getattr(self, "window", None)
+        if window is not None and not getattr(self, "_disable_temporal", False):
+            weight = window_weight(window, self.window_ramp, t_sec)
+            opacities = apply_window(opacities, weight)
+            gamma = gamma * (weight > 0.0)
+        opacities = opacities.clamp(min=1e-6)                         # [N]
 
         return means_t, quats_t, opacities, gamma
 
     # Per-row tensors deform() reads.
     _DEFORM_ROWS = (
         "means", "quats", "anchors", "log_sig_t", "mu_t", "zeta_br", "zeta_bt",
-        "c0r", "c1r", "c2r", "c0t", "c1t", "c2t", "is_static", "base_opa",
+        "c0r", "c1r", "c2r", "c0t", "c1t", "c2t", "is_static", "base_opa", "window",
     )
 
     @torch.no_grad()
@@ -1051,7 +1066,9 @@ class SplatsTriGS:
         rows = self.visibility_mask(frame, t_sec).nonzero(as_tuple=False).squeeze(-1)
         sub = copy.copy(self)
         for name in self._DEFORM_ROWS:
-            setattr(sub, name, getattr(self, name)[rows])
+            value = getattr(self, name, None)
+            if value is not None:
+                setattr(sub, name, value[rows])
         out = (rows, *sub.deform(t_sec))
         size = sum(x.numel() * x.element_size() for x in out)
         if self.__dict__.get("_playback_bytes", 0) + size <= self.cfg.playback_cache_gb * 1e9:
