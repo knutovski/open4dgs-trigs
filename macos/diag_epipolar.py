@@ -1,5 +1,5 @@
-"""Epipolarfehler von RoMa-v2-Matches gegen reference_export.json (verzeichnungskorrigiert), je Kamerapaar.
-Aufruf: python diag_epipolar.py <capture_dir> [frame] [setting: fast|precise]"""
+"""Epipolar error of RoMa v2 matches against reference_export.json (distortion-corrected), per camera pair.
+Usage: python diag_epipolar.py <capture_dir> [frame] [setting: fast|precise]"""
 import sys, itertools
 from pathlib import Path
 import numpy as np, cv2, torch
@@ -22,9 +22,9 @@ for a, b in itertools.combinations(names, 2):
     dense = roma.build_dense(img(a), img(b), ia, ib)
     pa, pb, cert = roma.sample_points_from_dense(dense, num=6000)
     keep = cert > 0.5; pa, pb = pa[keep], pb[keep]
-    if len(pa) < 200: print(f"{a}-{b}: nur {len(pa)} sichere Matches (kaum gemeinsames Bildfeld)"); continue
+    if len(pa) < 200: print(f"{a}-{b}: only {len(pa)} confident matches (little shared view)"); continue
     e = cam_geometry.epipolar_px(cams[a], cams[b], pa, pb); e = e[np.isfinite(e)]
     allerr.append(e)
-    print(f"{a}-{b}: {len(e)} Matches (cert>0.5) | Epipolarfehler px median {np.median(e):.2f}, p75 {np.percentile(e,75):.2f}, p90 {np.percentile(e,90):.2f}, Anteil >2.5px {100*(e>2.5).mean():.0f}%")
+    print(f"{a}-{b}: {len(e)} matches (cert>0.5) | epipolar error px median {np.median(e):.2f}, p75 {np.percentile(e,75):.2f}, p90 {np.percentile(e,90):.2f}, share >2.5px {100*(e>2.5).mean():.0f}%")
 e = np.concatenate(allerr)
-print(f"GESAMT ({S}, Frame {F}): median {np.median(e):.2f} px, p90 {np.percentile(e,90):.2f}, >2.5px {100*(e>2.5).mean():.0f}%")
+print(f"TOTAL ({S}, Frame {F}): median {np.median(e):.2f} px, p90 {np.percentile(e,90):.2f}, >2.5px {100*(e>2.5).mean():.0f}%")

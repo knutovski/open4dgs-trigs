@@ -1,5 +1,5 @@
-"""Rendert exportierte TRiGS-PLYs aus den COLMAP-Kameras und legt sie neben die Ground Truth.
-Aufruf: python render_ply_compare.py <data_dir> <ply_dir> <out.png> [--frames 0 5 9] [--cams 0 2 4]
+"""Render exported TRiGS PLYs from the COLMAP cameras next to the ground truth.
+Usage: python render_ply_compare.py <data_dir> <ply_dir> <out.png> [--frames 0 5 9] [--cams 0 2 4]
 """
 import argparse, math
 from pathlib import Path
@@ -57,5 +57,5 @@ for f in a.frames:
         row.append(np.concatenate([gt, r], 1))
     rows.append(np.concatenate(row, 1))
 Image.fromarray((np.concatenate(rows, 0) * 255).round().astype(np.uint8)).save(a.out)
-print(f"PSNR PLY-Rendering vs GT: mittel {np.mean(psnrs):.2f} dB, min {np.min(psnrs):.2f}, max {np.max(psnrs):.2f} "
-      f"({len(psnrs)} Bilder, Frames {a.frames}, Kameras {a.cams}) -> {a.out}")
+print(f"PSNR PLY rendering vs GT: mean {np.mean(psnrs):.2f} dB, min {np.min(psnrs):.2f}, max {np.max(psnrs):.2f} "
+      f"({len(psnrs)} images, frames {a.frames}, cameras {a.cams}) -> {a.out}")

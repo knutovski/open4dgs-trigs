@@ -1,6 +1,6 @@
-"""Rendert exportierte PLYs einer echten Aufnahme aus den kalibrierten Kameras (reference_export.json)
-und stellt sie neben die verzeichnungskorrigierten Originalbilder.
-Aufruf: python render_real_compare.py <capture> <ply_dir> <out.jpg> [--frames 1 115 230] [--scale 0.5]"""
+"""Render the exported PLYs of a real capture from its calibrated cameras (reference_export.json)
+next to the undistorted source frames.
+Usage: python render_real_compare.py <capture> <ply_dir> <out.jpg> [--frames 1 115 230] [--scale 0.5]"""
 import argparse, math, json
 from pathlib import Path
 import numpy as np, torch, cv2
@@ -20,7 +20,7 @@ cams = sorted(json.load(open(Path(a.cap) / "reference_export.json"))["cameras"],
 rows, ps = [], []
 meta = json.load(open(Path(a.plys) / "export_meta.json")); f0 = int(meta.get("start_frame", 0))
 for fr in a.frames:
-    idx = fr - 1 - f0 if fr - 1 - f0 >= 0 else 0      # Bild 000001 = Export-Frame 0
+    idx = fr - 1 - f0 if fr - 1 - f0 >= 0 else 0      # image 000001 = export frame 0
     d = read_ply(Path(a.plys) / f"frame_{idx:06d}.ply")
     T = lambda ks: torch.from_numpy(np.stack([d[k] for k in ks], 1).copy()).to(dev)
     means = T(["x", "y", "z"]); quats = torch.nn.functional.normalize(T(["rot_0", "rot_1", "rot_2", "rot_3"]), dim=-1)
@@ -44,4 +44,4 @@ for fr in a.frames:
     rows.append(np.concatenate(row, 0) if False else np.concatenate(row, 1))
 out = np.concatenate(rows, 0)
 cv2.imwrite(a.out, cv2.cvtColor((out * 255).round().astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])
-print(f"PSNR (unverzerrtes GT vs PLY-Rendering): mittel {np.mean(ps):.2f} dB, min {np.min(ps):.2f}, max {np.max(ps):.2f}, {len(ps)} Bilder")
+print(f"PSNR (undistorted GT vs PLY rendering): mean {np.mean(ps):.2f} dB, min {np.min(ps):.2f}, max {np.max(ps):.2f}, {len(ps)} images")
