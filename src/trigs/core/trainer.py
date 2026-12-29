@@ -57,6 +57,7 @@ from .optimizer_state import (
     export_param_state,
     load_param_state,
     remap_param_with_sliced_state,
+    step_visited_rows,
 )
 from .viewer_snapshot import should_snapshot, write_viewer_snapshot
 from ..math.quaternion import quaternion_multiply, quaternion_to_rotmat
@@ -404,6 +405,11 @@ class TrigsTrainingConfig:
     # their opacity). With few cameras, colours hidden in half-transparent layers fit every training
     # view and fall apart from new ones; each row then has to be right on its own. 0 = off.
     dynamic_dropout: float = 0.0
+    # OPT-IN: update a row (parameters and Adam moments) only on steps in which a render gave its
+    # opacity a gradient. Plain Adam moves rarely visible rows further per visit, so long sequences
+    # train noisier than short ones at the same visits per frame, and the size penalty shrinks
+    # rows while they are off screen. See optimizer_state.step_visited_rows.
+    update_visited_rows_only: bool = False
     # OPT-IN: JSON with a box {"axes": 3 unit rows, "offset": [3], "min": [3], "max": [3]}; a point x
     # is inside when min < axes @ x + offset < max. Dynamic rows whose mean leaves the box are made
     # transparent every dynamic_zone_every steps, so relocation recycles them. Walls and ceiling can
@@ -5488,7 +5494,7 @@ class TrigsTrainer:
 
                 render_colors, render_alphas, cam_gamma, cam_info = self._render(
                     params, cameras, cam_idx, t, sh_degree, config, step=step,
-                    dropout=float(config.dynamic_dropout),
+                    **({"dropout": float(config.dynamic_dropout)} if config.dynamic_dropout > 0.0 else {}),
                 )
                 device_synchronize()
 
@@ -5780,6 +5786,15 @@ class TrigsTrainer:
                     else torch.zeros_like(params["opacities"].data.reshape(-1))
                 )
 
+            # Rows the renders of this step reached, read before the regularisers add their gradients.
+            visited_rows = None
+            if config.update_visited_rows_only:
+                g_op = params["opacities"].grad
+                visited_rows = (
+                    torch.nonzero(g_op.detach().reshape(-1) != 0).reshape(-1) if g_op is not None
+                    else torch.zeros((0,), dtype=torch.long, device=params["opacities"].device)
+                )
+
             # Separate from the per-camera backward above, so it can be a
             # constant (e.g. an all-static model with no size penalty).
             if reg_total.requires_grad:
@@ -5824,8 +5839,11 @@ class TrigsTrainer:
             if step < 10 or step % 100 == 0:
                 _raise_on_nonfinite_grads(params, step)
 
-            for opt in optimizers.values():
-                opt.step()
+            for opt_name, opt in optimizers.items():
+                if visited_rows is None or opt_name in ("camera_time_offsets", "camera_appearance"):
+                    opt.step()
+                else:
+                    step_visited_rows(opt, visited_rows, int(params["means"].shape[0]))
                 opt.zero_grad(set_to_none=True)
 
             self._cuda_probe(
